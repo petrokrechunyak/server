@@ -16,12 +16,14 @@ import org.telegram.telegrambots.meta.api.objects.Message;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -49,6 +51,8 @@ public class ScheduleUtil {
     private static final String EMERGENCY_ENDED_TEXT = "✅ <b>Екстрені відключення скасовано, графіки знову діють.</b>\n\n";
     // one char per half-hour slot: з - powered, в - off, м - maybe powered
     private static final Pattern SCHEDULE_PATTERN = Pattern.compile("[взм]{" + (dates.length - 1) + "}");
+    // users subscribed to at least this many groups get their updated groups packed into as few messages as fit
+    private static final int JOIN_FROM_GROUPS = 4;
 
     public ScheduleUtil(MessageService messageService, UserRepo userRepo, GroupRepo groupRepo, CurrentDateRepo currentDateRepo) {
         ScheduleUtil.messageService = messageService;
@@ -194,9 +198,19 @@ public class ScheduleUtil {
                     .filter(Objects::nonNull)
                     .map(String::stripTrailing)
                     .collect(Collectors.toList());
-            // worst case one group takes ~1200 chars detailed and ~1400 compact, so at least 3 detailed
+            // with few groups one message per group reads better; with more they are packed together.
+            // worst case one group takes ~1300 chars detailed and ~1500 compact, so at least 3 detailed
             // or 2 compact groups always fit in one message; queued back to back, in group order
-            for (String message : MainUtil.joinWithinLimit(prefix, parts, "\n\n")) {
+            List<String> messagesToSend;
+            if (user.getGroups().size() < JOIN_FROM_GROUPS) {
+                messagesToSend = new ArrayList<>(parts);
+                if (!messagesToSend.isEmpty()) {
+                    messagesToSend.set(0, prefix + messagesToSend.get(0));
+                }
+            } else {
+                messagesToSend = MainUtil.joinWithinLimit(prefix, parts, "\n\n");
+            }
+            for (String message : messagesToSend) {
                 sends.add(sendMessageToUser(user, message));
             }
         }
@@ -207,10 +221,38 @@ public class ScheduleUtil {
     // sends are async, so report only once they have actually finished
     private static void reportWhenSent(CompletableFuture<?>[] sends, String what, long startTime) {
         CompletableFuture.allOf(sends).whenComplete((ignored, e) -> {
-            long failed = Arrays.stream(sends).filter(CompletableFuture::isCompletedExceptionally).count();
-            sendToMe("Усі повідомлення \"" + sends.length + "\" надіслані " + what + " за " + (System.currentTimeMillis() - startTime) + " мілісекунд"
-                    + (failed > 0 ? " (не доставлено: " + failed + ")" : ""));
+            long blocked = 0;
+            long errors = 0;
+            for (CompletableFuture<?> send : sends) {
+                Throwable error = failureOf(send);
+                if (error == null) {
+                    continue;
+                }
+                if (MainUtil.isBlockedByUser(error)) {
+                    blocked++;
+                } else {
+                    errors++;
+                }
+            }
+            String seconds = String.format(Locale.ROOT, "%.1f", (System.currentTimeMillis() - startTime) / 1000.0);
+            StringBuilder report = new StringBuilder("Усі повідомлення \"" + sends.length + "\" надіслані " + what
+                    + " за " + seconds + " секунд");
+            if (blocked > 0 || errors > 0) {
+                report.append(" (не доставлено: заблокували бота - ").append(blocked)
+                        .append(", помилки - ").append(errors).append(")");
+            }
+            sendToMe(report.toString());
         });
+    }
+
+    // only for futures that have already completed
+    private static Throwable failureOf(CompletableFuture<?> future) {
+        try {
+            future.join();
+            return null;
+        } catch (CompletionException | CancellationException e) {
+            return e;
+        }
     }
 
     public static String prepareScheduleMessage(Group g, String newSchedule, String date, boolean newDay) {
@@ -244,7 +286,7 @@ public class ScheduleUtil {
                             builder.append("<u>❌\uD83D\uDCA1Викл. | <b>заживлено</b></u>\n");
                             break;
                         case "вм":
-                            builder.append("<u>❌\uD83D\uDCA1Викл. | можливо заживлено </u>\n");
+                            builder.append("<u>❌❓Викл. | можливо заживлено</u>\n");
                             break;
                         case "зв":
                             builder.append("<u>\uD83D\uDCA1❌<b>Заживлено</b> | відключено</u>\n");
@@ -253,10 +295,10 @@ public class ScheduleUtil {
                             builder.append("<u>\uD83D\uDCA1❓<b>Заживлено</b> | можливо заживлено</u>\n");
                             break;
                         case "мз":
-                            builder.append("<u>❓\uD83D\uDCA1Можливо заживлено | <b>заживлено</b> </u>\n");
+                            builder.append("<u>❓\uD83D\uDCA1Можливо заживлено | <b>заживлено</b></u>\n");
                             break;
                         case "мв":
-                            builder.append("<u>❓❌Можливо заживлено | відключено </u>\n");
+                            builder.append("<u>❓❌Можливо заживлено | відключено</u>\n");
                             break;
                     }
                 }
@@ -279,7 +321,7 @@ public class ScheduleUtil {
                             builder.append("❌\uD83D\uDCA1Викл. | <b>заживлено</b>\n");
                             break;
                         case "вм":
-                            builder.append("❌\uD83D\uDCA1Викл. | можливо заживлено\n");
+                            builder.append("❌❓Викл. | можливо заживлено\n");
                             break;
                         case "зв":
                             builder.append("\uD83D\uDCA1❌<b>Заживлено</b> | відключено\n");
@@ -297,7 +339,7 @@ public class ScheduleUtil {
                 }
             }
         }
-        return builder.toString();
+        return builder.append(lightSummary(newSchedule)).toString();
     }
 
     public static String prepareCompactScheduleMessage(Group g, String newSchedule, String date, boolean newDay) {
@@ -341,7 +383,31 @@ public class ScheduleUtil {
                 .append(statusToText(prev))
                 .append("\n");
 
-        return builder.toString();
+        return builder.append(lightSummary(newSchedule)).toString();
+    }
+
+    // total hours with power, counting "maybe powered" slots too
+    private static String lightSummary(String schedule) {
+        long powered = schedule.chars().filter(c -> c == 'з').count();
+        long maybe = schedule.chars().filter(c -> c == 'м').count();
+        if (powered + maybe == 0) {
+            return "\n❌ Світла не буде <b>весь день</b>\n";
+        }
+        StringBuilder builder = new StringBuilder("\n💡 Світло буде: <b>")
+                .append(formatSlots(powered + maybe)).append("</b>");
+        if (maybe > 0) {
+            builder.append(" (з них можливо заживлено ").append(formatSlots(maybe)).append(")");
+        }
+        return builder.append("\n").toString();
+    }
+
+    // one slot is half an hour
+    private static String formatSlots(long slots) {
+        long hours = slots / 2;
+        if (slots % 2 == 0) {
+            return hours + " год";
+        }
+        return hours == 0 ? "30 хв" : hours + " год 30 хв";
     }
 
     private static String statusToText(char c) {
