@@ -44,7 +44,7 @@ The scheduler only ticks every 5 s and calls `ScheduleUtil.checkIfDue`, which de
 `/refresh` (admin-only) triggers a scrape on demand through `checkForSchedule`, ignoring the interval. `checkForSchedule` is `synchronized`, so the two can't broadcast the same change twice. The scraper parses and validates all 12 groups (`[взм]{48}`) before saving anything. If one group's string is malformed, the whole check is skipped. That prevents a partial save, where some groups are updated in the DB but never announced.
 
 **Update routing (`CallerBot.onUpdateReceived`):**
-- Only text messages in **private** chats are dispatched. Text that doesn't start with `/` goes to `FeedbackCommand` (see below). For commands, `CommandContainer.retrieveCommand` matches on the first token before a space or `@`. Unknown commands go to the no-op `UnknownCommand`.
+- Only text messages in **private** chats are dispatched. A text of just 1–3 digits goes to `GroupScheduleCommand`. Any other text that doesn't start with `/` goes to `FeedbackCommand`. Both are described below. For commands, `CommandContainer.retrieveCommand` matches on the first token before a space or `@`. Unknown commands go to the no-op `UnknownCommand`.
 - Callback queries are answered right away, which stops the spinner on the pressed button. Each one is either `"TOGGLE_MODE"` (switches the user between compact and detailed messages) or a group number (toggles the subscription). Both edit the original message, re-rendering the keyboard from `MainUtil.prepareKeyboard`. `/start` and both callbacks share the message text `MainUtil.GROUP_SELECTION_TEXT`.
 
 **Feedback (`FeedbackCommand`).** The `/start` menu (`GROUP_SELECTION_TEXT`) has one line inviting ideas and questions. That line is the only place the invitation appears: it's deliberately never added to schedules or broadcasts.
@@ -53,6 +53,13 @@ The scheduler only ticks every 5 s and calls `ScheduleUtil.checkIfDue`, which de
 - **Limit:** at most 10 forwarded messages per user per 10 minutes. The 11th gets one "забагато" notice; the rest are dropped quietly. The counters are in memory.
 - **Admin → user:** the admin replies (Telegram "Reply") to a forwarded message. The target id is read only from the leading `💬 #id`, and only on messages sent by the bot, so a name containing `#id…` can't redirect a reply. The admin then gets ✅ or ❌, with blocked users reported separately. Admin text that isn't such a reply gets a hint.
 - **Text only:** photos, stickers and voice messages aren't dispatched at all. Texts are cut to 3900 characters to leave room for the header.
+
+**Group lookup (`GroupScheduleCommand`).** A message that is just a group number gets that group's current schedule, without subscribing.
+- **Format:** the user's chosen format (compact or detailed), built with the 4-argument formatters, so there's no comparison, the same as the subscription message.
+- **Edge cases:** numbers outside 1–12 get a hint. During emergency outages the reply is `EMERGENCY_TEXT`.
+- **Warning:** a user who doesn't get updates for that group (it isn't one of their groups, or they ran `/stop`) is told so once, in a line under the schedule. `User.notSubscribedWarningShown` records that. A null value, which is what rows from before the column have, counts as not shown yet.
+- **Missing users** are created unsubscribed, the same way `/stop` does it.
+- **Admin replies:** when the admin answers a forwarded feedback message with just a number, it's handed to `FeedbackCommand` as a reply instead of being treated as a lookup.
 
 **Schedule data model.** A group's schedule is a 48-character string, one character per 30-minute slot:
 - `з` means powered;

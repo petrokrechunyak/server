@@ -35,6 +35,10 @@ public class User {
     // broadcasts go out in ascending order: lower gets schedules first
     private Integer priority;
 
+    // true once the user was told that a group they looked up by number isn't one they get updates for;
+    // null (rows from before this column) means not yet
+    private Boolean notSubscribedWarningShown;
+
     @ManyToMany(mappedBy = "users")
     private List<Group> groups;
 
