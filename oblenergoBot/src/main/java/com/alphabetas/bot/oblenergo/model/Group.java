@@ -28,7 +28,11 @@ public class Group {
             inverseJoinColumns = @JoinColumn(name = "user_id"))
     private List<User> users;
 
+    // today's schedule (CurrentDate.date)
     private String shutdowns;
+
+    // the next day's schedule (CurrentDate.nextDate), or null while the site has none
+    private String nextShutdowns;
 
     @Transient
     private String oldShutdowns;
