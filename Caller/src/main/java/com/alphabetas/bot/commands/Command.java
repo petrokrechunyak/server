@@ -33,7 +33,7 @@ public abstract class Command {
     protected Integer threadId;
     protected Update update;
     public MessageService messageService;
-    public static final Long TEST_CHAT_ID = -1001907509347L;
+    public static final Long TEST_CHAT_ID = -5298514970L;
 
     public Command() {
         Arrays.stream(getSpecialArgs()).forEach(x -> CommandContainer.classMap.put(x, this));
