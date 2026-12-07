@@ -14,7 +14,7 @@ public class CommandContainer {
     private final MessageService messageService;
 
     // All Commands
-    Command start, stop, unknown, stats, say, refresh, support, priority;
+    Command start, stop, unknown, stats, say, refresh, support, priority, feedback;
 
     public CommandContainer(MessageService messageService, UserRepo userRepo, GroupRepo groupRepo, CurrentDateRepo currentDateRepo) {
         this.commands = new HashMap<>();
@@ -28,6 +28,7 @@ public class CommandContainer {
         unknown = new UnknownCommand();
         support = new SupportCommand(messageService);
         priority = new PriorityCommand(messageService, userRepo);
+        feedback = new FeedbackCommand(messageService, userRepo);
 
         new ScheduleUtil(messageService, userRepo, groupRepo,  currentDateRepo);
 
@@ -41,6 +42,10 @@ public class CommandContainer {
     }
 
     public Command retrieveCommand(String command){
+        // anything that isn't a command is an idea or a question for the admin
+        if (!command.trim().startsWith("/")) {
+            return feedback;
+        }
         // \s so "/say\ntext" works; split returns an empty array for input like "@"
         String[] parts = command.trim().split("[\\s@]");
         return parts.length == 0 ? unknown : commands.getOrDefault(parts[0].toLowerCase(), unknown);
