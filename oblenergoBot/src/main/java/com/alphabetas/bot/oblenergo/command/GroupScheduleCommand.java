@@ -10,6 +10,9 @@ import com.alphabetas.bot.oblenergo.utils.ScheduleUtil;
 import org.telegram.telegrambots.meta.api.objects.Message;
 import org.telegram.telegrambots.meta.api.objects.Update;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * A message that is just a number shows that group's current schedule, without subscribing to it.
  */
@@ -66,19 +69,21 @@ public class GroupScheduleCommand implements Command {
                 .orElseGet(() -> userRepo.save(new User(from.getId(), from.getUserName(), from.getFirstName(), false)));
         Group group = groupRepo.findById(groupId).get();
 
-        // 4-argument formatters: no comparison with an earlier schedule, same as the subscription message
-        String text = Boolean.TRUE.equals(user.getCompact())
-                ? ScheduleUtil.prepareCompactScheduleMessage(group, group.getShutdowns(), ScheduleUtil.getCurrentDate(), false)
-                : ScheduleUtil.prepareScheduleMessage(group, group.getShutdowns(), ScheduleUtil.getCurrentDate(), false);
+        // today's schedule, plus the next day's once the site has it; same as the subscription message
+        List<String> messages = new ArrayList<>(ScheduleUtil.currentScheduleMessages(group, Boolean.TRUE.equals(user.getCompact())));
 
         boolean getsUpdates = Boolean.TRUE.equals(user.getSubscribed()) && user.getGroups().contains(group);
         if (!getsUpdates && !Boolean.TRUE.equals(user.getNotSubscribedWarningShown())) {
-            // only the first time: after that the user knows, and the line would just be noise
-            text += NOT_SUBSCRIBED_WARNING;
+            // only the first time: after that the user knows, and the line would just be noise.
+            // at most two days of one group, so the line always fits under the last one
+            int last = messages.size() - 1;
+            messages.set(last, messages.get(last) + "\n" + NOT_SUBSCRIBED_WARNING);
             user.setNotSubscribedWarningShown(true);
             userRepo.save(user);
         }
 
-        service.sendMessage(chatId, text);
+        for (String text : messages) {
+            service.sendMessage(chatId, text);
+        }
     }
 }

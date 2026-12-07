@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A Telegram bot (Spring Boot 2.7, long polling, `telegrambots-spring-boot-starter` 6.3) that scrapes power-outage schedules for Chernivtsi from `https://oblenergo.cv.ua/shutdowns/?next` and pushes them to subscribed users per outage group (1–12). All user-facing text is Ukrainian and sent with HTML parse mode.
+A Telegram bot (Spring Boot 2.7, long polling, `telegrambots-spring-boot-starter` 6.3) that scrapes power-outage schedules for Chernivtsi from `https://oblenergo.cv.ua/shutdowns/` (today) and `/shutdowns/?next` (the next day) and pushes them to subscribed users per outage group (1–12). All user-facing text is Ukrainian and sent with HTML parse mode.
 
 The git root is `D:\server`, a multi-project repo: this bot lives in `oblenergoBot/`, next to a separate `Caller/` bot. The root `docker-compose.yml` only runs `Caller`. This bot has its own `docker-compose.yml` with its own Postgres.
 
@@ -39,6 +39,7 @@ The scheduler only ticks every 5 s and calls `ScheduleUtil.checkIfDue`, which de
 - **Backoff:** while the site fails, the interval doubles after every failed check, up to 15 min. A failure is an IOException, a non-200 answer, or a page with neither a schedule nor the emergency banner. A `Retry-After` header is respected.
 - **Admin alerts:** the log chat hears about it after 5 failed checks in a row, and again when the site recovers.
 - **Session:** all requests go through one jsoup session, so the site's cookies (Cloudflare's included) are kept between checks.
+- **Two pages:** every check fetches `/shutdowns/`. Only if that page links to `?next` (`a[href*=?next]`, present once the next day's schedule is out) does it fetch `?next` too, 1–3 s later, the way a visitor would follow the link. If `?next` fails or is malformed, today's changes are still processed, but the check counts as failed for the backoff.
 - **No cheaper check:** the site (Cloudflare in front of PHP) sends no `ETag`, `Last-Modified` or `Cache-Control`, so conditional requests can't replace a full fetch.
 
 `/refresh` (admin-only) triggers a scrape on demand through `checkForSchedule`, ignoring the interval. `checkForSchedule` is `synchronized`, so the two can't broadcast the same change twice. The scraper parses and validates all 12 groups (`[взм]{48}`) before saving anything. If one group's string is malformed, the whole check is skipped. That prevents a partial save, where some groups are updated in the DB but never announced.
@@ -55,7 +56,7 @@ The scheduler only ticks every 5 s and calls `ScheduleUtil.checkIfDue`, which de
 - **Text only:** photos, stickers and voice messages aren't dispatched at all. Texts are cut to 3900 characters to leave room for the header.
 
 **Group lookup (`GroupScheduleCommand`).** A message that is just a group number gets that group's current schedule, without subscribing.
-- **Format:** the user's chosen format (compact or detailed), built with the 4-argument formatters, so there's no comparison, the same as the subscription message.
+- **Format:** `ScheduleUtil.currentScheduleMessages`, the same as the subscription message. It shows today's schedule, plus the next day's once the site has it, in the user's chosen format (compact or detailed). Both days fit in one message. There's no comparison.
 - **Edge cases:** numbers outside 1–12 get a hint. During emergency outages the reply is `EMERGENCY_TEXT`.
 - **Warning:** a user who doesn't get updates for that group (it isn't one of their groups, or they ran `/stop`) is told so once, in a line under the schedule. `User.notSubscribedWarningShown` records that. A null value, which is what rows from before the column have, counts as not shown yet.
 - **Missing users** are created unsubscribed, the same way `/stop` does it.
@@ -70,29 +71,40 @@ The scraper builds it like this:
 1. It reads the date from `#gsv > ul > p`.
 2. It reads each group's string from `div#inf{N}`, strips spaces, and replaces `"мз"` with `"м"`.
 
-A group counts as changed when the scraped date differs from the single `CurrentDate` row (table `current_data`) or when its string differs from `Group.shutdowns`. `Group.oldShutdowns` is `@Transient` and holds the previous string only so `prepareScheduleMessage` can underline the hours that changed. It compares both half-hour slots of each hour. `prepareCompactScheduleMessage` instead collapses runs of the same status.
+**Two days are tracked separately.** Before this, the bot read only `?next`, and once the next day was out it stopped seeing changes to today's schedule. Now the DB keeps two slots:
+- **Today:** `Group.shutdowns`, with its date in `CurrentDate.date`.
+- **The next day:** `Group.nextShutdowns`, with its date in `CurrentDate.nextDate`. Both are null while the site has no next day.
+- `CurrentDate` is the single row of table `current_data`. `ScheduleUtil.applyPages` handles each check:
+  - **Midnight:** when today's page shows the stored next date, the next slot moves into today's, silently. Users already have it.
+  - **Migration:** when the stored date is after today's page and there's no next slot, the data came from the old `?next`-only version. That data becomes the next slot, and today's page goes into today's slot, silently.
+  - **Changes:** a group counts as changed for a day when that day's date is new (resend all groups, "Графік на") or when its string differs from the stored slot.
+  - **Stale next day:** if today's date is new and a stored next day is older (the bot was down), the stored next day is dropped.
+  - **Fallback:** a `?next` page whose date isn't after today's (the site showing today again) is ignored. Dates are parsed as `dd.MM.yyyy` (`isAfter`); an unparseable date counts as later.
+  - **Saving:** everything is saved together, and only when something changed.
 
-Both formatters pick their header by checking `oldShutdowns == null`: "Графік на" when it's null, "Зміни в графіку на" when it isn't. So neither formatter may write to `oldShutdowns`.
+`Group.oldShutdowns` is `@Transient` and holds the previous string only so `prepareScheduleMessage` can underline the hours that changed. It compares both half-hour slots of each hour. `prepareCompactScheduleMessage` instead collapses runs of the same status.
+
+Both formatters pick their header by checking `oldShutdowns == null`: "Графік на" when it's null, "Зміни в графіку на" when it isn't. So neither formatter may write to `oldShutdowns`. The broadcast passes them a throwaway `Group` per day and group (`new Group(id)` plus `oldShutdowns`), not the entity, because the formatters only read the id and `oldShutdowns`.
 
 **Broadcasting changes goes per user, not per group.**
-1. `updateAndSendSchedule` builds each updated group's detailed and compact text once.
+1. `broadcast` builds each updated day-and-group's detailed and compact text once.
 2. It loads all subscribed users together with their groups in a single query (`UserRepo.findSubscribedWithGroups`).
-3. Each user gets the texts for their updated groups, in group-number order. A user subscribed to fewer than 4 groups (`ScheduleUtil.JOIN_FROM_GROUPS`) gets one message per group. Everyone else gets them packed into as few messages as fit Telegram's 4096-character limit. The limit counts visible text, not HTML tags. `MainUtil.joinWithinLimit` never splits a group between messages.
+3. Each user gets the texts for their updated groups: today's first, then the next day's, each in group-number order. A user subscribed to fewer than 4 groups (`ScheduleUtil.JOIN_FROM_GROUPS`) gets one message per group. Everyone else gets them packed into as few messages as fit Telegram's 4096-character limit. The limit counts visible text, not HTML tags. `MainUtil.joinWithinLimit` never splits a group between messages.
 
 Both formatters end with a summary of the powered hours (`lightSummary`), counting "maybe powered" slots too. In broadcasts the summary line also shows the change in brackets (`lightChange`), e.g. "💡 Світло буде: 14 год (+1 год), з них можливо заживлено 2 год", "(−30 хв)" or "(без змін)". The change uses the same count as the summary.
-- **What it compares with:** within a day, the group's previous version. On a new day, the last schedule of the previous date.
-- **When it's left out:** after emergency outages, because that schedule may be days old. Also in the subscription message, which calls the 4-argument formatter overloads. Without a change, the maybe-powered part keeps its own brackets.
+- **What it compares with:** within a day, the group's previous version of that day. A newly published next day is compared with today's schedule. A new today, after the bot was down, is compared with the latest day it knew.
+- **When it's left out:** after emergency outages, because that schedule may be days old. Also left out when the schedule is shown on request (subscription, lookup by number), which uses the 4-argument formatter overloads. Without a change, the maybe-powered part keeps its own brackets.
 
-At worst a group takes ~1300 characters in detailed format and ~1520 in compact, so at least 3 detailed or 2 compact groups always fit. Real schedules usually fit 5 detailed groups, or all 12 compact ones, in one message. The admin report is one message per broadcast, not one per group. It gives the time in seconds and splits undelivered messages into blocked users (403) and other errors.
+At worst a group takes ~1300 characters in detailed format and ~1520 in compact, so at least 3 detailed or 2 compact groups always fit. Real schedules usually fit 5 detailed groups, or all 12 compact ones, in one message. The admin report is one message per broadcast, not one per group, e.g. "з графіками груп 1, 2 на 07.12.2026; 2 на 08.12.2026". It gives the time in seconds and splits undelivered messages into blocked users (403) and other errors.
 
 **Priorities.** `User.priority` decides who gets broadcasts first: lower goes first. The default is 100, and the admin gets 0.
 - Every broadcast query orders its recipients by priority: schedules (`findSubscribedWithGroups`), the emergency notice, and `/say`. The sender dispatches bulk messages in the order they were queued, so priority order is delivery order.
 - The new column arrives empty on existing rows (`ddl-auto`). `CallerBot.fillData` then gives the admin 0 and everyone else 100. It only fills rows where the priority is null, so values set with `/priority` survive restarts.
 - `/priority <id> <priority>` (admin only) sets a user's priority, and `/priority <id>` shows it. Negative values work too.
 
-**Emergency outages (екстрені відключення).** During emergency outages the site drops the schedule block (`#gsv`, `div#inf*`). In its place it shows an `article.wrap_article_v2_emergency` banner, which is only an image. `ScheduleUtil.processPage` checks for that banner before anything else. The state is stored in `CurrentDate.emergency`, the same single row as the date, so restarts don't announce it again.
+**Emergency outages (екстрені відключення).** During emergency outages the site drops the schedule block (`#gsv`, `div#inf*`). In its place it shows an `article.wrap_article_v2_emergency` banner, which is only an image. `ScheduleUtil.processPages` checks today's page for that banner before anything else, and then doesn't fetch `?next`. The state is stored in `CurrentDate.emergency`, the same single row as the date, so restarts don't announce it again.
 - **Start:** the emergency flag goes from false to true, and `EMERGENCY_TEXT` goes to every subscribed user who has at least one group. Later checks with the banner still on the page send nothing.
-- **End:** only once a schedule passes validation. All groups are resent as on a new day. Each user's first message starts with an "Екстрені відключення скасовано" line. It's a prefix rather than a separate message, so it can't arrive after the schedule.
+- **End:** only once a schedule passes validation. All groups are resent for both days, as on a new day. Each user's first message starts with an "Екстрені відключення скасовано" line. It's a prefix rather than a separate message, so it can't arrive after the schedule.
 - **Fresh DB during an emergency:** the state row is created with `date = null`. The date is filled in when the schedule comes back.
 - **Subscribing during an emergency:** `CallerBot` sends `EMERGENCY_TEXT` instead of the stored, no-longer-valid schedule.
 

@@ -19,7 +19,11 @@ public class CurrentDate {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    // the date on today's page (/shutdowns/)
     private String date;
+
+    // the date on the next day's page (?next), or null while the site has none
+    private String nextDate;
 
     // true while the site shows emergency outages instead of the schedule; null (old rows) means false
     private Boolean emergency;

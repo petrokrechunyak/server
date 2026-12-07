@@ -122,9 +122,10 @@ public class CallerBot extends TelegramLongPollingBot {
                     // schedules don't apply during emergency outages, so the stored one would mislead
                     messageService.sendMessage(user.getUserId(), ScheduleUtil.EMERGENCY_TEXT);
                 } else {
-                    String longMessage = ScheduleUtil.prepareScheduleMessage(group, group.getShutdowns(), ScheduleUtil.getCurrentDate(), false);
-                    String compactMessage = ScheduleUtil.prepareCompactScheduleMessage(group, group.getShutdowns(), ScheduleUtil.getCurrentDate(), false);
-                    messageService.sendMessage(user.getUserId(), user.getCompact().equals(Boolean.TRUE) ? compactMessage : longMessage);
+                    // today's schedule, and the next day's too once the site has it
+                    for (String message : ScheduleUtil.currentScheduleMessages(group, Boolean.TRUE.equals(user.getCompact()))) {
+                        messageService.sendMessage(user.getUserId(), message);
+                    }
                 }
 
                 groupList.add(group);
