@@ -21,6 +21,7 @@ services:
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
       BOT_TOKEN: ${OBLENERGO_TOKEN:?set OBLENERGO_TOKEN in .env}
       BOT_USERNAME: ${OBLENERGO_USERNAME:?set OBLENERGO_USERNAME in .env}
+      TZ: Europe/Kiev
     networks:
       - oblenergo-network
 
