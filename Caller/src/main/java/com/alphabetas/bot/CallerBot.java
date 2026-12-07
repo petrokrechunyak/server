@@ -115,16 +115,16 @@ if(update.hasMessage() && update.getMessage().hasText() && update.getMessage().g
 //        if(true) {
 //            return;
 //        }
-//	if(update.getMessage().getChat().getId().toString().equals("-1003569426305")) {
-//            ForwardMessage forwardMessage = new ForwardMessage("-5090393176", "-1003569426305", update.getMessage().getMessageId());
-//            try {
-//                execute(forwardMessage);
-//            } catch (TelegramApiException e) {
-//                throw new RuntimeException(e);
-//            }
-//        }
+	if(update.getMessage().getChat().getId().toString().equals("-1003569426305")) {
+            ForwardMessage forwardMessage = new ForwardMessage("-5298514970", "-1003569426305", update.getMessage().getMessageId());
+            try {
+                execute(forwardMessage);
+            } catch (TelegramApiException e) {
+                throw new RuntimeException(e);
+            }
+        }
         if(update.hasMessage()) {
-//            spaceUtils.trimSpaces(update);
+            spaceUtils.trimSpaces(update);
             if(update.getMessage().getForwardFrom() != null) {
                 return;
             }

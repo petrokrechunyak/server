@@ -23,7 +23,7 @@ public class SpaceUtils {
     private final String botToken;
     private final MessageService messageService;
 
-    private final String testId = String.valueOf(Command.TEST_CHAT_ID);
+    private final String testId = "5298514970";
 
     public SpaceUtils(MessageService messageService, String botToken) {
         this.messageService = messageService;
