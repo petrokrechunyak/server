@@ -30,15 +30,29 @@ mvn clean package -DskipTests
 - `CommandContainer` instantiates every command with `new`. It also runs `new ScheduleUtil(...)` only for its side effect: that call fills `ScheduleUtil`'s **static** repo and service fields. `ScheduleUtil` is a static utility, and its static methods only work after `CallerBot` has been constructed.
 - The constructor seeds the database when tables are empty: a stub user with id `-1`, and 12 `Group` rows whose `shutdowns` is `"з"` repeated 48 times. The `@Bean void fillData()` method is a startup hack that backfills `compact = null` to `false`.
 
-**The scheduler lives in `StartCommand`.** `StartCommand` is a Spring `@Component` (it has an `@Autowired` constructor taking `CallerBot`) and holds the `@Scheduled(fixedDelay = 3 min)` job that calls `ScheduleUtil.checkForSchedule()`. That means two `StartCommand` instances exist:
+**The scheduler lives in `StartCommand`.** `StartCommand` is a Spring `@Component` (it has an `@Autowired` constructor taking `CallerBot`) and holds the `@Scheduled(fixedDelay = 5 s)` job that calls `ScheduleUtil.checkIfDue()`. That means two `StartCommand` instances exist:
 - one created by `CommandContainer`, which handles `/start`;
 - the Spring bean, which runs the scheduler.
 
-`/refresh` (admin-only) triggers the same scrape on demand. `checkForSchedule` is `synchronized`, so the two can't broadcast the same change twice. The scraper parses and validates all 12 groups (`[взм]{48}`) before saving anything. If one group's string is malformed, the whole check is skipped. That prevents a partial save, where some groups are updated in the DB but never announced.
+The scheduler only ticks every 5 s and calls `ScheduleUtil.checkIfDue`, which decides whether a check is due:
+- **Interval:** about once a minute, at a random moment within ±15 s, so the site sees one visitor at a low, irregular rate.
+- **Backoff:** while the site fails, the interval doubles after every failed check, up to 15 min. A failure is an IOException, a non-200 answer, or a page with neither a schedule nor the emergency banner. A `Retry-After` header is respected.
+- **Admin alerts:** the log chat hears about it after 5 failed checks in a row, and again when the site recovers.
+- **Session:** all requests go through one jsoup session, so the site's cookies (Cloudflare's included) are kept between checks.
+- **No cheaper check:** the site (Cloudflare in front of PHP) sends no `ETag`, `Last-Modified` or `Cache-Control`, so conditional requests can't replace a full fetch.
+
+`/refresh` (admin-only) triggers a scrape on demand through `checkForSchedule`, ignoring the interval. `checkForSchedule` is `synchronized`, so the two can't broadcast the same change twice. The scraper parses and validates all 12 groups (`[взм]{48}`) before saving anything. If one group's string is malformed, the whole check is skipped. That prevents a partial save, where some groups are updated in the DB but never announced.
 
 **Update routing (`CallerBot.onUpdateReceived`):**
-- Only text messages in **private** chats are dispatched. `CommandContainer.retrieveCommand` matches on the first token before a space or `@`. Unknown text goes to the no-op `UnknownCommand`.
+- Only text messages in **private** chats are dispatched. Text that doesn't start with `/` goes to `FeedbackCommand` (see below). For commands, `CommandContainer.retrieveCommand` matches on the first token before a space or `@`. Unknown commands go to the no-op `UnknownCommand`.
 - Callback queries are answered right away, which stops the spinner on the pressed button. Each one is either `"TOGGLE_MODE"` (switches the user between compact and detailed messages) or a group number (toggles the subscription). Both edit the original message, re-rendering the keyboard from `MainUtil.prepareKeyboard`. `/start` and both callbacks share the message text `MainUtil.GROUP_SELECTION_TEXT`.
+
+**Feedback (`FeedbackCommand`).** The `/start` menu (`GROUP_SELECTION_TEXT`) has one line inviting ideas and questions. That line is the only place the invitation appears: it's deliberately never added to schedules or broadcasts.
+- **User → admin:** any non-command text is sent to the admin's private chat (not the log chat). It starts with `💬 #id<userId>`, then the sender's link and their subscribed groups. The hashtag lets the admin tap it to see the whole conversation.
+- **Confirmation:** the user gets "передано" once per burst, i.e. for the first message after a 2-minute pause. If the forward fails, they're told so.
+- **Limit:** at most 10 forwarded messages per user per 10 minutes. The 11th gets one "забагато" notice; the rest are dropped quietly. The counters are in memory.
+- **Admin → user:** the admin replies (Telegram "Reply") to a forwarded message. The target id is read only from the leading `💬 #id`, and only on messages sent by the bot, so a name containing `#id…` can't redirect a reply. The admin then gets ✅ or ❌, with blocked users reported separately. Admin text that isn't such a reply gets a hint.
+- **Text only:** photos, stickers and voice messages aren't dispatched at all. Texts are cut to 3900 characters to leave room for the header.
 
 **Schedule data model.** A group's schedule is a 48-character string, one character per 30-minute slot:
 - `з` means powered;
@@ -58,7 +72,11 @@ Both formatters pick their header by checking `oldShutdowns == null`: "Граф�
 2. It loads all subscribed users together with their groups in a single query (`UserRepo.findSubscribedWithGroups`).
 3. Each user gets the texts for their updated groups, in group-number order. A user subscribed to fewer than 4 groups (`ScheduleUtil.JOIN_FROM_GROUPS`) gets one message per group. Everyone else gets them packed into as few messages as fit Telegram's 4096-character limit. The limit counts visible text, not HTML tags. `MainUtil.joinWithinLimit` never splits a group between messages.
 
-Both formatters end with a summary of the powered hours (`lightSummary`), counting "maybe powered" slots too. At worst a group takes ~1300 characters in detailed format and ~1500 in compact, so at least 3 detailed or 2 compact groups always fit. Real schedules usually fit 5 detailed groups, or all 12 compact ones, in one message. The admin report is one message per broadcast, not one per group. It gives the time in seconds and splits undelivered messages into blocked users (403) and other errors.
+Both formatters end with a summary of the powered hours (`lightSummary`), counting "maybe powered" slots too. In broadcasts the summary line also shows the change in brackets (`lightChange`), e.g. "💡 Світло буде: 14 год (+1 год), з них можливо заживлено 2 год", "(−30 хв)" or "(без змін)". The change uses the same count as the summary.
+- **What it compares with:** within a day, the group's previous version. On a new day, the last schedule of the previous date.
+- **When it's left out:** after emergency outages, because that schedule may be days old. Also in the subscription message, which calls the 4-argument formatter overloads. Without a change, the maybe-powered part keeps its own brackets.
+
+At worst a group takes ~1300 characters in detailed format and ~1520 in compact, so at least 3 detailed or 2 compact groups always fit. Real schedules usually fit 5 detailed groups, or all 12 compact ones, in one message. The admin report is one message per broadcast, not one per group. It gives the time in seconds and splits undelivered messages into blocked users (403) and other errors.
 
 **Priorities.** `User.priority` decides who gets broadcasts first: lower goes first. The default is 100, and the admin gets 0.
 - Every broadcast query orders its recipients by priority: schedules (`findSubscribedWithGroups`), the emergency notice, and `/say`. The sender dispatches bulk messages in the order they were queued, so priority order is delivery order.

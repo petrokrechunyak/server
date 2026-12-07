@@ -9,6 +9,7 @@ import com.alphabetas.bot.oblenergo.repo.GroupRepo;
 import com.alphabetas.bot.oblenergo.repo.UserRepo;
 import com.alphabetas.bot.oblenergo.service.MessageService;
 import lombok.extern.slf4j.Slf4j;
+import org.jsoup.Connection;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.telegram.telegrambots.meta.api.objects.Message;
@@ -24,6 +25,8 @@ import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -54,6 +57,22 @@ public class ScheduleUtil {
     // users subscribed to at least this many groups get their updated groups packed into as few messages as fit
     private static final int JOIN_FROM_GROUPS = 4;
 
+    private static final String SCHEDULE_URL = "https://oblenergo.cv.ua/shutdowns/?next";
+    private static final long CHECK_INTERVAL_MS = TimeUnit.SECONDS.toMillis(60);
+    private static final long CHECK_JITTER_MS = TimeUnit.SECONDS.toMillis(15);
+    private static final long MAX_BACKOFF_MS = TimeUnit.MINUTES.toMillis(15);
+    private static final int REPORT_AFTER_FAILURES = 5;
+    // one session, so the site sees one visitor: its cookies (Cloudflare's too) are kept between checks
+    private static final Connection session = Jsoup.newSession()
+            .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36")
+            .referrer("https://www.google.com")
+            .timeout((int) TimeUnit.SECONDS.toMillis(20))
+            .ignoreHttpErrors(true);
+    // guarded by ScheduleUtil.class
+    private static long nextCheckAt;
+    private static int failedChecks;
+    private static long siteRetryAfterMs;
+
     public ScheduleUtil(MessageService messageService, UserRepo userRepo, GroupRepo groupRepo, CurrentDateRepo currentDateRepo) {
         ScheduleUtil.messageService = messageService;
         ScheduleUtil.userRepo = userRepo;
@@ -62,43 +81,93 @@ public class ScheduleUtil {
         LogChat.init(messageService);
     }
 
-    // synchronized: /refresh and the scheduler could otherwise both detect the same change and broadcast it twice
-    public static synchronized void checkForSchedule() {
+    /**
+     * Called every few seconds by the scheduler; checks the site only when a check is due. Checks come about
+     * once per {@link #CHECK_INTERVAL_MS}, at a random moment within {@link #CHECK_JITTER_MS}, so the site
+     * sees one visitor at a low, irregular rate. While the site fails or answers with something unexpected,
+     * the interval doubles after every failed check, up to {@link #MAX_BACKOFF_MS}.
+     */
+    public static synchronized void checkIfDue() {
+        if (System.currentTimeMillis() < nextCheckAt) {
+            return;
+        }
+        boolean ok = checkForSchedule();
+        if (ok) {
+            if (failedChecks >= REPORT_AFTER_FAILURES) {
+                sendToMe("✅ Сайт обленерго знову відповідає");
+            }
+            failedChecks = 0;
+        } else if (++failedChecks == REPORT_AFTER_FAILURES) {
+            sendToMe("⚠️ Сайт обленерго не відповідає або повертає не те (" + failedChecks
+                    + " перевірок поспіль), перевіряю рідше");
+        }
+        nextCheckAt = System.currentTimeMillis() + nextCheckDelayMs();
+    }
+
+    private static long nextCheckDelayMs() {
+        long delay = failedChecks == 0 ? CHECK_INTERVAL_MS
+                : Math.min(MAX_BACKOFF_MS, CHECK_INTERVAL_MS << Math.min(failedChecks, 10));
+        delay += ThreadLocalRandom.current().nextLong(-CHECK_JITTER_MS, CHECK_JITTER_MS + 1);
+        delay = Math.max(delay, siteRetryAfterMs);
+        siteRetryAfterMs = 0;
+        return delay;
+    }
+
+    /**
+     * Synchronized: /refresh and the scheduler could otherwise both detect the same change and broadcast it twice.
+     *
+     * @return false if the page couldn't be fetched or understood
+     */
+    public static synchronized boolean checkForSchedule() {
         log.info("checking for new schedule");
         Document doc;
         try {
-            doc = Jsoup.connect("https://oblenergo.cv.ua/shutdowns/?next")
-                    .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36")
-                    .referrer("https://www.google.com")
-                    .get();
+            Connection.Response response = session.newRequest().url(SCHEDULE_URL).execute();
+            if (response.statusCode() != 200) {
+                log.warn("Schedule page answered {} {}", response.statusCode(), response.statusMessage());
+                siteRetryAfterMs = retryAfterMs(response.header("Retry-After"));
+                return false;
+            }
+            doc = response.parse();
         } catch (IOException e) {
-            e.printStackTrace();
-            return;
+            log.warn("Schedule page request failed: {}", e.toString());
+            return false;
         }
 
-        processPage(doc);
+        boolean understood = processPage(doc);
 
         log.info("Checking for new schedule ended");
+        return understood;
     }
 
-    private static void processPage(Document doc) {
+    // Retry-After in seconds; the HTTP-date form is rare enough to be ignored
+    private static long retryAfterMs(String header) {
+        try {
+            return header == null ? 0 : TimeUnit.SECONDS.toMillis(Long.parseLong(header.trim()));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    // false if the page has neither a schedule nor the emergency banner, or its schedule is malformed
+    private static boolean processPage(Document doc) {
         // during emergency outages the site replaces the schedule with this banner
         if (!doc.select("article.wrap_article_v2_emergency").isEmpty()) {
             startEmergency();
-            return;
+            return true;
         }
 
         List<String> dateTexts = doc.select("#gsv > ul > p").eachText();
         if (dateTexts.isEmpty()) {
             log.warn("Schedule date not found on the page, skipping check");
-            return;
+            return false;
         }
         String newDate = dateTexts.get(0);
         if(currentDateRepo.findAll().isEmpty()) {
             currentDateRepo.save(new CurrentDate(newDate));
         }
 
-        updateAndSendSchedule(newDate, doc);
+        return updateAndSendSchedule(newDate, doc);
     }
 
     public static String getCurrentDate() {
@@ -128,7 +197,8 @@ public class ScheduleUtil {
         reportWhenSent(sends, "з попередженням про екстрені відключення", time);
     }
 
-    private static void updateAndSendSchedule(String newDate, Document doc) {
+    // false if a group's schedule is malformed; nothing is saved or sent then
+    private static boolean updateAndSendSchedule(String newDate, Document doc) {
         // parse every group before saving anything: failing halfway would leave some groups
         // updated in the DB but never announced, and the next check would see no change
         String[] schedules = new String[CallerBot.GROUPS_NUMBER + 1];
@@ -137,13 +207,14 @@ public class ScheduleUtil {
             String el = texts.isEmpty() ? "" : texts.get(0).replaceAll(" ", "").replace("мз", "м");
             if (!SCHEDULE_PATTERN.matcher(el).matches()) {
                 log.warn("Unexpected schedule for group {}: '{}', skipping check", i, el);
-                return;
+                return false;
             }
             schedules[i] = el;
         }
 
         CurrentDate state = currentDateRepo.findAll().get(0);
-        boolean newDay = !newDate.equals(state.getDate());
+        String previousDate = state.getDate();
+        boolean newDay = !newDate.equals(previousDate);
         // the schedule is back after emergency outages: resend it to everyone, like on a new day
         boolean emergencyEnded = Boolean.TRUE.equals(state.getEmergency());
         boolean resendAll = newDay || emergencyEnded;
@@ -175,15 +246,23 @@ public class ScheduleUtil {
 
         log.info("Schedule updated in number of groups: {}", updated.size());
         if (updated.isEmpty()) {
-            return;
+            return true;
         }
+
+        // powered time is compared with what each group had before: within a day the previous version, on a new
+        // day the last schedule of the previous date. Not after emergency outages: that schedule is from before
+        // they started and may be days old.
+        boolean compare = !emergencyEnded && previousDate != null;
 
         // built once per group; these Group instances are the only ones holding oldShutdowns for highlighting
         Map<Integer, String> longMessages = new HashMap<>();
         Map<Integer, String> compactMessages = new HashMap<>();
         for (Group group : updated) {
-            longMessages.put(group.getGroupId(), prepareScheduleMessage(group, group.getShutdowns(), newDate, resendAll));
-            compactMessages.put(group.getGroupId(), prepareCompactScheduleMessage(group, group.getShutdowns(), newDate, resendAll));
+            String previous = compare ? group.getOldShutdowns() : null;
+            longMessages.put(group.getGroupId(), prepareScheduleMessage(group, group.getShutdowns(), newDate,
+                    resendAll, previous));
+            compactMessages.put(group.getGroupId(), prepareCompactScheduleMessage(group, group.getShutdowns(), newDate,
+                    resendAll, previous));
         }
 
         // per user, so someone subscribed to several updated groups gets them together instead of one message each
@@ -216,6 +295,7 @@ public class ScheduleUtil {
         }
         String groupIds = updated.stream().map(group -> group.getGroupId().toString()).collect(Collectors.joining(", "));
         reportWhenSent(sends.toArray(new CompletableFuture[0]), "з графіками груп " + groupIds, time);
+        return true;
     }
 
     // sends are async, so report only once they have actually finished
@@ -256,6 +336,14 @@ public class ScheduleUtil {
     }
 
     public static String prepareScheduleMessage(Group g, String newSchedule, String date, boolean newDay) {
+        return prepareScheduleMessage(g, newSchedule, date, newDay, null);
+    }
+
+    /**
+     * @param previous schedule to compare the powered time with, or null for no comparison
+     */
+    public static String prepareScheduleMessage(Group g, String newSchedule, String date, boolean newDay,
+                                                String previous) {
         String[] args = newSchedule.split("");
         StringBuilder builder = new StringBuilder(newDay || g.getOldShutdowns() == null
                 ? "Графік на <b>" + date + "</b>"
@@ -339,10 +427,18 @@ public class ScheduleUtil {
                 }
             }
         }
-        return builder.append(lightSummary(newSchedule)).toString();
+        return builder.append(lightSummary(newSchedule, previous)).toString();
     }
 
     public static String prepareCompactScheduleMessage(Group g, String newSchedule, String date, boolean newDay) {
+        return prepareCompactScheduleMessage(g, newSchedule, date, newDay, null);
+    }
+
+    /**
+     * @param previous schedule to compare the powered time with, or null for no comparison
+     */
+    public static String prepareCompactScheduleMessage(Group g, String newSchedule, String date, boolean newDay,
+                                                       String previous) {
         StringBuilder builder = new StringBuilder();
 
         // Якщо весь день світло — окреме повідомлення
@@ -351,7 +447,7 @@ public class ScheduleUtil {
                     ? "Графік на <b>" + date + "</b>"
                     : "Зміни в графіку на <b>" + date + "</b>")
                     + " в групі <u>" + g.getGroupId() + "</u>\n"
-                    + "💡 Світло буде <b>весь день</b>";
+                    + "💡 Світло буде <b>весь день</b>" + lightChange(newSchedule, previous);
         }
         builder.append(newDay || g.getOldShutdowns() == null
                 ? "Графік на <b>" + date + "</b>"
@@ -383,22 +479,41 @@ public class ScheduleUtil {
                 .append(statusToText(prev))
                 .append("\n");
 
-        return builder.append(lightSummary(newSchedule)).toString();
+        return builder.append(lightSummary(newSchedule, previous)).toString();
     }
 
-    // total hours with power, counting "maybe powered" slots too
-    private static String lightSummary(String schedule) {
+    // total hours with power, counting "maybe powered" slots too, plus the change against `previous` if given
+    private static String lightSummary(String schedule, String previous) {
         long powered = schedule.chars().filter(c -> c == 'з').count();
         long maybe = schedule.chars().filter(c -> c == 'м').count();
+        String change = lightChange(schedule, previous);
         if (powered + maybe == 0) {
-            return "\n❌ Світла не буде <b>весь день</b>\n";
+            return "\n❌ Світла не буде <b>весь день</b>" + change + "\n";
         }
         StringBuilder builder = new StringBuilder("\n💡 Світло буде: <b>")
-                .append(formatSlots(powered + maybe)).append("</b>");
+                .append(formatSlots(powered + maybe)).append("</b>").append(change);
         if (maybe > 0) {
-            builder.append(" (з них можливо заживлено ").append(formatSlots(maybe)).append(")");
+            // no second pair of brackets right after the change
+            builder.append(change.isEmpty() ? " (з них можливо заживлено " : ", з них можливо заживлено ")
+                    .append(formatSlots(maybe)).append(change.isEmpty() ? ")" : "");
         }
         return builder.append("\n").toString();
+    }
+
+    // " (+1 год)", " (−30 хв)", " (без змін)"; empty when there's no previous schedule
+    private static String lightChange(String schedule, String previous) {
+        if (previous == null) {
+            return "";
+        }
+        long delta = lightSlots(schedule) - lightSlots(previous);
+        if (delta == 0) {
+            return " (без змін)";
+        }
+        return " (" + (delta > 0 ? "+" : "−") + formatSlots(Math.abs(delta)) + ")";
+    }
+
+    private static long lightSlots(String schedule) {
+        return schedule.chars().filter(c -> c == 'з' || c == 'м').count();
     }
 
     // one slot is half an hour

@@ -76,8 +76,9 @@ public class StartCommand implements Command {
         return sendMessage;
     }
 
-    @Scheduled(fixedDelay = 60000 * 3)
+    // a short tick: ScheduleUtil decides when a check is actually due (interval, jitter, backoff)
+    @Scheduled(fixedDelay = 5000)
     public void go() {
-        ScheduleUtil.checkForSchedule();
+        ScheduleUtil.checkIfDue();
     }
 }

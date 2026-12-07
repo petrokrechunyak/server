@@ -36,7 +36,8 @@ public class MainUtil {
     public static final String GROUP_SELECTION_TEXT =
             "Виберіть групу по якій хочете отримувати графіки(можна вибрати декілька)!\n" +
             "Для відписки напишіть /stop\n" +
-            "Буду вдячний вашій підтримці: /support\n\n" +
+            "Буду вдячний вашій підтримці: /support\n" +
+            "💬 Ідеї чи питання? Просто напишіть сюди\n\n" +
             "Щоб знайти свою групу нажміть <u><a href='https://oblenergo.cv.ua/shutdowns-search/'>сюди</a></u>";
 
     public static InlineKeyboardMarkup prepareKeyboard(User user) {
