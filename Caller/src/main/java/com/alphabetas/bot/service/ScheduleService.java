@@ -18,6 +18,8 @@ import org.telegram.telegrambots.meta.api.objects.chatmember.*;
 
 import java.io.File;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.alphabetas.bot.utils.ServiceUtils.chatService;
 import static com.alphabetas.bot.utils.ServiceUtils.userService;
@@ -37,6 +39,14 @@ public class ScheduleService {
 
     private static final int SECOND = 1000;
     private static final int DAY = 86400 * SECOND;
+
+    // Telegram allows about 30 requests per second per bot, the clean-up stays well below that
+    private static final long MIN_REQUEST_INTERVAL_MS = 50;
+    private static final int MAX_RATE_LIMIT_RETRIES = 3;
+    private static final int MAX_RETRY_AFTER_SECONDS = 60;
+    private static final int DEFAULT_RETRY_AFTER_SECONDS = 1;
+    private static final Pattern RETRY_AFTER = Pattern.compile("retry after (\\d+)", Pattern.CASE_INSENSITIVE);
+    private static long lastRequestTime;
 
     public ScheduleService(CallerBot bot) {
         messageService = new MessageServiceImpl();
@@ -88,7 +98,10 @@ public class ScheduleService {
             int currentSize = u.getNames().size();
             try {
                 log.info("trying to find user {}", u);
-                chatMember = messageService.getChatMember(chat.getId(), u.getUserId());
+                chatMember = getChatMemberWithRetry(chat.getId(), u.getUserId());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
             } catch (Exception e) {
                 String msg = String.valueOf(e.getMessage());
                 Long migratedTo = getMigratedTo(e);
@@ -97,8 +110,8 @@ public class ScheduleService {
                     break;
                 } else if(msg.contains("chat not found") || msg.contains("chat was deleted")
                         || msg.contains("bot was kicked") || msg.contains("bot is not a member")) {
-                    log.info("chat not found");
-                    chatService.delete(chat);
+                    // the chat itself is unavailable: stop checking it, but keep the chat and its users
+                    log.warn("Chat {} is unavailable, skipping it: {}", chat.getId(), msg);
                     break;
                 } else if(msg.contains("user not found") || msg.contains("member not found")
                         || msg.contains("USER_ID_INVALID")) {
@@ -107,8 +120,8 @@ public class ScheduleService {
                     log.info("user to delete found:(Exception)" + u);
                     continue;
                 } else if(!msg.contains("PARTICIPANT_ID_INVALID")) {
-                    // Network errors, 429, 5xx say nothing about the user, so nobody may be deleted
-                    // because of them. The chat will be checked again next time.
+                    // Network errors, 5xx and 429 that outlasted the retries say nothing about the user,
+                    // so nobody may be deleted because of them. The chat will be checked again next time.
                     log.warn("Can't check users of chat {}: {}", chat.getId(), msg);
                     break;
                 }
@@ -125,15 +138,64 @@ public class ScheduleService {
                     counter += currentSize;
                 }
             }
-
-            try {
-                Thread.sleep(50); // Telegram allows about 30 requests per second
-            } catch (InterruptedException e) {
-                throw new RuntimeException(e);
-            }
         }
         return counter;
 
+    }
+
+    private static ChatMember getChatMemberWithRetry(Long chatId, Long userId) throws InterruptedException {
+        for (int attempt = 0; ; attempt++) {
+            throttle();
+            try {
+                return messageService.getChatMember(chatId, userId);
+            } catch (RuntimeException e) {
+                Integer retryAfter = retryAfterSeconds(e);
+                if (retryAfter == null || attempt >= MAX_RATE_LIMIT_RETRIES || retryAfter > MAX_RETRY_AFTER_SECONDS) {
+                    throw e;
+                }
+                log.warn("Rate limited by Telegram, retry {} in {} s", attempt + 1, retryAfter);
+                Thread.sleep(retryAfter * 1000L);
+            }
+        }
+    }
+
+    /**
+     * Keeps the requests of all clean-ups (scheduled and /clear) under Telegram's limits.
+     */
+    private static synchronized void throttle() throws InterruptedException {
+        long wait = lastRequestTime + MIN_REQUEST_INTERVAL_MS - System.currentTimeMillis();
+        if (wait > 0) {
+            Thread.sleep(wait);
+        }
+        lastRequestTime = System.currentTimeMillis();
+    }
+
+    /**
+     * @return seconds to wait if the error is Telegram's "Too Many Requests", otherwise null
+     */
+    private static Integer retryAfterSeconds(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof TelegramApiRequestException) {
+                TelegramApiRequestException requestException = (TelegramApiRequestException) t;
+                if (requestException.getErrorCode() != null && requestException.getErrorCode() == 429) {
+                    ResponseParameters parameters = requestException.getParameters();
+                    if (parameters != null && parameters.getRetryAfter() != null) {
+                        return parameters.getRetryAfter();
+                    }
+                    return parseRetryAfter(String.valueOf(t.getMessage()));
+                }
+            }
+            String msg = t.getMessage();
+            if (msg != null && msg.contains("Too Many Requests")) {
+                return parseRetryAfter(msg);
+            }
+        }
+        return null;
+    }
+
+    private static int parseRetryAfter(String msg) {
+        Matcher matcher = RETRY_AFTER.matcher(msg);
+        return matcher.find() ? Integer.parseInt(matcher.group(1)) : DEFAULT_RETRY_AFTER_SECONDS;
     }
 
     private static Long getMigratedTo(Exception e) {
