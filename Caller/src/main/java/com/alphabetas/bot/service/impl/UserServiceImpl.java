@@ -38,9 +38,10 @@ public class UserServiceImpl implements UserService {
 
     @Override
     public void delete(CallerUser callerUser) {
-        MarriageModel marriage = marriageService.findByUserIdAndChat(callerUser.getUserId(), callerUser.getCallerChat());
-        if(marriage != null) {
-            marriageService.delete(marriage);
+        for(MarriageModel marriage: marriageService.findAllByChat(callerUser.getCallerChat())) {
+            if(callerUser.getUserId().equals(marriage.getUser1Id()) || callerUser.getUserId().equals(marriage.getUser2Id())) {
+                marriageService.delete(marriage);
+            }
         }
 
         if(callerUser.getGroupNames() != null) {

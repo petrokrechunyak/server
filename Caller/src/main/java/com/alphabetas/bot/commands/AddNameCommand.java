@@ -1,5 +1,6 @@
 package com.alphabetas.bot.commands;
 
+import static com.alphabetas.bot.model.enums.ReturnCodesEnum.NOT_ENOUGH_RIGHTS;
 import com.alphabetas.bot.model.CallerUser;
 import com.alphabetas.bot.model.Name;
 import com.alphabetas.bot.utils.CommandUtils;
@@ -38,6 +39,12 @@ public class AddNameCommand extends Command {
                 messageService.sendMessage("У ботів не може бути імен :/");
                 return IMPOSSIBLE_TO_USE_WITH_BOTS.getReturnCode();
             }
+        }
+
+        // "!" in reply to someone adds names to that person
+        if(msgText.startsWith("!") && repliedMessage != null && !isAdmin()) {
+            messageService.sendMessage("Команди, які починаються з \"!\", можуть використовувати лише адміністратори чату");
+            return NOT_ENOUGH_RIGHTS.getReturnCode();
         }
 
         String[] args = CommandUtils.getNamesFromMessage(CommandUtils.trimMessage(msgText, getSpecialArgs()));

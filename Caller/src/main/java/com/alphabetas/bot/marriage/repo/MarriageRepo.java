@@ -8,9 +8,10 @@ import java.util.List;
 
 public interface MarriageRepo extends JpaRepository<MarriageModel, Long> {
 
-    MarriageModel getByUser1IdAndChat(Long user1, CallerChat chat);
+    // "First": a user could get into two marriages before the check in MarriageCallback was added
+    MarriageModel findFirstByUser1IdAndChat(Long user1, CallerChat chat);
 
-    MarriageModel getByUser2IdAndChat(Long user2, CallerChat chat);
+    MarriageModel findFirstByUser2IdAndChat(Long user2, CallerChat chat);
 
     List<MarriageModel> findAllByChat(CallerChat chat);
 }

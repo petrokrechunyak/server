@@ -39,6 +39,11 @@ public class MarriageCallback extends CallBack{
                 messageService.sendMessage(repliedUser.getMentionedUser() + " співчуваємо, ви запізнилися. Користувач " + user.getMentionedUser() + " вже знаходиться в шлюбі");
                 return;
             }
+            if(marriageService.findByUserIdAndChat(repliedUser.getUserId(), chat) != null) {
+                messageService.deleteMessage(update.getCallbackQuery().getMessage().getMessageId());
+                messageService.sendMessage(repliedUser.getMentionedUser() + ", ви вже знаходитеся в шлюбі. Два шлюба одночасно - це неприйнятно!");
+                return;
+            }
             MarriageModel marriage = createMarriage(user.getUserId(), repliedUser.getUserId());
             marriageService.save(marriage);
             messageService.sendMessage(String.format(MARRIAGE_CREATED, user.getMentionedUser(), repliedUser.getMentionedUser()));

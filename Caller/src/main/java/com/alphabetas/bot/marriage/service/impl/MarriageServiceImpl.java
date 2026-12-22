@@ -18,9 +18,9 @@ public class MarriageServiceImpl implements MarriageService {
     @Override
     public MarriageModel findByUserIdAndChat(Long userId, CallerChat chat) {
         MarriageModel marriage;
-        marriage = repo.getByUser1IdAndChat(userId, chat);
+        marriage = repo.findFirstByUser1IdAndChat(userId, chat);
         if(marriage == null) {
-            return repo.getByUser2IdAndChat(userId, chat);
+            return repo.findFirstByUser2IdAndChat(userId, chat);
         }
         return marriage;
     }

@@ -1,5 +1,7 @@
 package com.alphabetas.bot.service;
 
+import org.telegram.telegrambots.meta.exceptions.TelegramApiRequestException;
+import org.telegram.telegrambots.meta.api.objects.ResponseParameters;
 import com.alphabetas.bot.CallerBot;
 import com.alphabetas.bot.model.CallerChat;
 import com.alphabetas.bot.model.CallerUser;
@@ -46,17 +48,18 @@ public class ScheduleService {
         new Thread(() -> {
             List<CallerChat> all = chatService.findAll();
             for(CallerChat chat: all) {
-                if(chat.getTitle() == null) {
-                    chatService.delete(chat);
-                    return;
-                }
-                int counter = checkForDelete(chat);
-                if(counter != 0) {
-                    try {
-                        messageService.sendMessage(chat.getId(), "Очищено імен: " + counter, false);
-                    } catch (Exception e) {
-                        messageService.sendErrorMessage(ExceptionUtils.getStackTrace(e));
+                // one broken chat mustn't stop the cleanup of the others
+                try {
+                    if(chat.getTitle() == null) {
+                        chatService.delete(chat);
+                        continue;
                     }
+                    int counter = checkForDelete(chat);
+                    if(counter != 0) {
+                        messageService.sendMessage(chat.getId(), "Очищено імен: " + counter, false);
+                    }
+                } catch (Exception e) {
+                    messageService.sendErrorMessage(ExceptionUtils.getStackTrace(e));
                 }
             }
         }).start();
@@ -87,20 +90,28 @@ public class ScheduleService {
                 log.info("trying to find user {}", u);
                 chatMember = messageService.getChatMember(chat.getId(), u.getUserId());
             } catch (Exception e) {
-                String msg = e.getMessage();
-                if(msg.contains("chat not found") || msg.contains("chat was deleted")
-                        || msg.contains("bot was kicked")
-                        || msg.contains("group chat was upgraded to a supergroup chat")) {
+                String msg = String.valueOf(e.getMessage());
+                Long migratedTo = getMigratedTo(e);
+                if(migratedTo != null) {
+                    chatService.migrate(chat.getId(), migratedTo);
+                    break;
+                } else if(msg.contains("chat not found") || msg.contains("chat was deleted")
+                        || msg.contains("bot was kicked") || msg.contains("bot is not a member")) {
                     log.info("chat not found");
                     chatService.delete(chat);
                     break;
-                } else if(!msg.contains("PARTICIPANT_ID_INVALID")) {
+                } else if(msg.contains("user not found") || msg.contains("member not found")
+                        || msg.contains("USER_ID_INVALID")) {
                     userService.delete(u);
                     counter += currentSize;
                     log.info("user to delete found:(Exception)" + u);
                     continue;
+                } else if(!msg.contains("PARTICIPANT_ID_INVALID")) {
+                    // Network errors, 429, 5xx say nothing about the user, so nobody may be deleted
+                    // because of them. The chat will be checked again next time.
+                    log.warn("Can't check users of chat {}: {}", chat.getId(), msg);
+                    break;
                 }
-
             }
             if(chatMember instanceof ChatMemberLeft ||
                     chatMember instanceof ChatMemberBanned) {
@@ -116,13 +127,21 @@ public class ScheduleService {
             }
 
             try {
-                Thread.sleep(10);
+                Thread.sleep(50); // Telegram allows about 30 requests per second
             } catch (InterruptedException e) {
                 throw new RuntimeException(e);
             }
         }
         return counter;
 
+    }
+
+    private static Long getMigratedTo(Exception e) {
+        if(e.getCause() instanceof TelegramApiRequestException) {
+            ResponseParameters parameters = ((TelegramApiRequestException) e.getCause()).getParameters();
+            return parameters == null ? null : parameters.getMigrateToChatId();
+        }
+        return null;
     }
 
     @Scheduled(cron = "0 0 3 * * *")

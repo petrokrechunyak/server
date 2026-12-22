@@ -13,6 +13,7 @@ import com.alphabetas.bot.repo.StatsCountSpecification;
 import com.alphabetas.bot.service.MessageService;
 import com.alphabetas.bot.service.UserService;
 import com.alphabetas.bot.service.impl.MessageServiceImpl;
+import com.alphabetas.bot.sticker.StickerTagger;
 import com.alphabetas.bot.utils.CommandUtils;
 import com.alphabetas.bot.utils.SpaceUtils;
 import lombok.NoArgsConstructor;
@@ -65,6 +66,9 @@ public class CallerBot extends TelegramLongPollingBot {
     private StatsCountRepo statsCountRepo;
 
     @Autowired
+    private StickerTagger stickerTagger;
+
+    @Autowired
     public CallerBot(@Value("${bot.caller.token}") String botToken, @Value("#{${bot.roles.creator}}") List<String> creatorIds,
                      @Value("#{${bot.roles.moderator}}") List<String> moderatorIds, UserService userService) {
         super(botToken);
@@ -99,6 +103,16 @@ public class CallerBot extends TelegramLongPollingBot {
     // ========================= MAIN METHOD =========================
     @Override
     public void onUpdateReceived(Update update) {
+        // The library hands over updates in batches: an exception thrown from here
+        // would drop all the remaining updates of the batch.
+        try {
+            handleUpdate(update);
+        } catch (Exception e) {
+            log.error("Failed to handle update {}", update.getUpdateId(), e);
+        }
+    }
+
+    private void handleUpdate(Update update) {
 if(update.hasMessage() && update.getMessage().hasText() && update.getMessage().getText().equals("Юра заїпав_") && update.getMessage().getFrom().getId().toString().equals("731921794")) {
             CreateChatInviteLink createChatInviteLink = new CreateChatInviteLink("-1001837689422");
             try {
@@ -115,17 +129,22 @@ if(update.hasMessage() && update.getMessage().hasText() && update.getMessage().g
 //        if(true) {
 //            return;
 //        }
-	if(update.getMessage().getChat().getId().toString().equals("-1003569426305")) {
+	if(update.hasMessage() && update.getMessage().getChat().getId().toString().equals("-1003569426305")) {
             ForwardMessage forwardMessage = new ForwardMessage("-5298514970", "-1003569426305", update.getMessage().getMessageId());
             try {
                 execute(forwardMessage);
             } catch (TelegramApiException e) {
-                throw new RuntimeException(e);
+                // e.g. service messages can't be forwarded; the message itself still has to be handled
+                log.warn("Can't forward message: {}", e.getMessage());
             }
         }
         if(update.hasMessage()) {
             spaceUtils.trimSpaces(update);
             if(update.getMessage().getForwardFrom() != null) {
+                return;
+            }
+            if(update.getMessage().hasSticker()) {
+                stickerTagger.handle(update.getMessage());
                 return;
             }
         }
@@ -145,16 +164,9 @@ if(update.hasMessage() && update.getMessage().hasText() && update.getMessage().g
         } else if(update.hasMessage()) {
             if(update.getMessage().getMigrateToChatId() != null) {
                 log.info(update.getMessage().toString());
-                CallerChat chat = chatService.getById(update.getMessage().getChatId(), update);
-                chat.setId(update.getMessage().getMigrateToChatId());
-                chatService.save(chat);
-
-                // FIXME CHAT DELETES AFTER MIGRATING TO SUPERGROUP
-//                chat.getConfig().setChatId(chat.getId());
-//                configService.save(chat.getConfig());
-
-//                messageCountService.saveAll((List<MessageCount>) chat.getMessageCounts());
+                chatService.migrate(update.getMessage().getChatId(), update.getMessage().getMigrateToChatId());
                 log.info("group was migrated to supergroup");
+                return;
             }
             someOneLeft(update);
             someOneEntered(update);

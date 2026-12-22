@@ -6,6 +6,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.text.SimpleDateFormat;
@@ -32,6 +33,9 @@ public class DatabaseBackupService {
 
     private static final String BACKUP_DIR = "./backups";
     private static final String DB_NAME = "caller";
+    private static final String DUMP_MARKER = "-- PostgreSQL database dump";
+    private static final String CLEAR_SCHEMA_SQL =
+            "DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO public;";
 
     public DatabaseBackupService() {
         createBackupDirectory();
@@ -127,16 +131,14 @@ public class DatabaseBackupService {
 
             log.info("Starting database restore from: {}", backupFilePath);
 
-            // Clear whole DB schema first to avoid conflicts (drop all objects)
-            clearDatabaseSchema();
-
             // Create a temporary file with filtered SQL (also adds IF NOT EXISTS where applicable)
             tempFile = File.createTempFile("backup_", ".sql");
             filterBackupFile(backupFile, tempFile);
 
             String dbName = extractDatabaseName();
 
-            // Use psql for plain text SQL files; stop on first error
+            // Drop all objects and restore in a single transaction: if the file turns out
+            // to be broken, everything is rolled back and the current data stays
             ProcessBuilder pb = new ProcessBuilder(
                     "psql",
                     "-U", datasourceUsername,
@@ -144,6 +146,8 @@ public class DatabaseBackupService {
                     "-p", dbPort,
                     "-d", dbName,
                     "-v", "ON_ERROR_STOP=1",
+                    "--single-transaction",
+                    "-c", CLEAR_SCHEMA_SQL,
                     "-f", tempFile.getAbsolutePath()
             );
 
@@ -193,40 +197,6 @@ public class DatabaseBackupService {
     }
 
     /**
-     * Executes a psql command to drop and recreate the public schema, fully clearing DB objects.
-     * This is safer than relying on individual DROP statements in the dump and avoids ordering issues.
-     */
-    private void clearDatabaseSchema() throws IOException, InterruptedException {
-        String dbName = extractDatabaseName();
-        String cmd = "DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO public;";
-
-        ProcessBuilder pb = new ProcessBuilder(
-                "psql",
-                "-U", datasourceUsername,
-                "-h", dbHost,
-                "-p", dbPort,
-                "-d", dbName,
-                "-c", cmd
-        );
-        pb.environment().put("PGPASSWORD", datasourcePassword);
-        pb.redirectErrorStream(true);
-
-        Process process = pb.start();
-
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                log.debug("psql-clear: {}", line);
-            }
-        }
-
-        int exit = process.waitFor();
-        if (exit != 0) {
-            throw new IOException("Failed to clear database schema, psql exit code: " + exit);
-        }
-    }
-
-    /**
      * Filters backup file to remove incompatible PostgreSQL configuration parameters
      * Handles version compatibility issues and adds IF NOT EXISTS where reasonable
      */
@@ -240,11 +210,13 @@ public class DatabaseBackupService {
                 "backend_flush_after"
         };
 
-        try (BufferedReader reader = new BufferedReader(new FileReader(sourceFile));
-             FileWriter writer = new FileWriter(targetFile)) {
+        try (BufferedReader reader = new BufferedReader(new FileReader(sourceFile, StandardCharsets.UTF_8));
+             FileWriter writer = new FileWriter(targetFile, StandardCharsets.UTF_8)) {
 
+            boolean isDump = false;
             String line;
             while ((line = reader.readLine()) != null) {
+                isDump |= line.startsWith(DUMP_MARKER);
                 boolean shouldSkip = false;
 
                 String trimmed = line.trim();
@@ -280,6 +252,10 @@ public class DatabaseBackupService {
 
                 writer.write(line);
                 writer.write("\n");
+            }
+            // an empty file would "restore" successfully and leave an empty database
+            if (!isDump) {
+                throw new IOException("The file is not a pg_dump backup");
             }
         }
 

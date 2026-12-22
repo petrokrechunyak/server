@@ -1,0 +1,15 @@
+services:
+  sticker-bot:
+    build:
+      context: ./
+    container_name: sticker_bot
+    restart: always
+    environment:
+      BOT_TOKEN: ${STICKER_BOT_TOKEN:?set STICKER_BOT_TOKEN in .env}
+      BOT_USERNAME: ${STICKER_BOT_USERNAME:?set STICKER_BOT_USERNAME in .env}
+      # file_unique_id of the trigger sticker(s), comma-separated.
+      # Send the sticker to the bot in a private chat to get it.
+      STICKER_IDS: ${STICKER_IDS:-}
+      # Users to tag in reply to the sticker.
+      TAG_USER_IDS: ${TAG_USER_IDS:-747004284,731921794,832582112,879631082,899588502,761848271}
+      TZ: Europe/Kyiv

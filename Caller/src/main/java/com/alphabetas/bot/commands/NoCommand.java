@@ -19,6 +19,7 @@ import org.telegram.telegrambots.meta.api.objects.MessageEntity;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.User;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -83,6 +84,9 @@ public class NoCommand extends Command {
         put("тицьнути", "%s тицьнув(ла) %s 🤏");
     }};
 
+    // start of the Unicode private use area
+    private static final char FIRST_PLACEHOLDER = '\uE000';
+
     @Autowired
     private StatsCountService statsCountServiceImpl;
 
@@ -94,7 +98,23 @@ public class NoCommand extends Command {
         return Pattern.compile(pattern, Pattern.CASE_INSENSITIVE).matcher(text).find();
     }
 
-    private static String replace(String text, String toSearch, Name name) {
+    /**
+     * Stores the link and returns a one-character placeholder for it, so that names
+     * are never searched for inside links ("user" is a part of every tg://user?id=).
+     */
+    private static String hideLink(String link, List<String> links) {
+        links.add(link);
+        return String.valueOf((char) (FIRST_PLACEHOLDER + links.size() - 1));
+    }
+
+    private static String restoreLinks(String text, List<String> links) {
+        for (int i = 0; i < links.size(); i++) {
+            text = text.replace(String.valueOf((char) (FIRST_PLACEHOLDER + i)), links.get(i));
+        }
+        return text;
+    }
+
+    private static String replace(String text, String toSearch, Name name, List<String> links) {
         toSearch = toSearch.toLowerCase();
         String exceptWords = "[^" + CommandUtils.TEMPLATE_REGEX + "]";
         Pattern pattern = Pattern.compile("(" + exceptWords + toSearch + exceptWords + ")", Pattern.CASE_INSENSITIVE);
@@ -103,9 +123,9 @@ public class NoCommand extends Command {
             String old = matcher.group(1).toLowerCase();
             text = StringUtils.replaceIgnoreCase(text, old,
                     old.charAt(0) +
-                            makeLink(
+                            hideLink(makeLink(
                                     name.getCallerUser().getUserId(),
-                                    name.getName()) +
+                                    name.getName()), links) +
                             old.charAt(old.length() - 1));
         }
         return text;
@@ -198,8 +218,9 @@ public class NoCommand extends Command {
             replyMessage = String.format(builder.toString(), repliedUser.getMentionedUser(), user.getMentionedUser());
         } else if (args.length > 1 && !to.getIsBot()) {
             builder.append("\nЗі словами: \"<b>")
-                    .append(StringUtils.replaceIgnoreCase(update.getMessage().getText(),
-                            args[0] + "\n", ""))
+                    // the text goes through String.format below, so "%" has to be doubled
+                    .append(CommandUtils.escapeHtml(StringUtils.replaceIgnoreCase(update.getMessage().getText(),
+                            args[0] + "\n", "")).replace("%", "%%"))
                     .append("</b>\"");
             replyMessage = String.format(builder.toString(), user.getMentionedUser(), repliedUser.getMentionedUser());
         }
@@ -221,7 +242,9 @@ public class NoCommand extends Command {
     }
 
     public void callUser() {
-        String msgText = " " + update.getMessage().getText() + " ";
+        String msgText = " " + CommandUtils.escapeHtml(update.getMessage().getText())
+                .replaceAll("[\\x{E000}-\\x{F8FF}]", "") + " ";
+        List<String> links = new ArrayList<>();
         boolean send = false;
         chat.setNames(chat.getNames()
                 .stream()
@@ -239,10 +262,10 @@ public class NoCommand extends Command {
                 if(StringUtils.containsIgnoreCase(msgText, full)) {
                     StringBuilder mentions = new StringBuilder("$" + CommandUtils.decryptSpace(groupName.getName()) + ": ");
                     for(CallerUser user1: groupName.getUsers()) {
-                        mentions.append(makeLink(user1.getUserId(),
+                        mentions.append(hideLink(makeLink(user1.getUserId(),
                                 user1.getNames().isEmpty()
                                         ? user1.getFirstname()
-                                        : CommandUtils.decryptSpace(user1.getNames().stream().findFirst().get().getName()))).append(", ");
+                                        : CommandUtils.decryptSpace(user1.getNames().stream().findFirst().get().getName())), links)).append(", ");
                     }
                     mentions.delete(mentions.length() - 2, mentions.length());
                     msgText = StringUtils.replaceIgnoreCase(msgText, full, mentions.toString());
@@ -263,14 +286,14 @@ public class NoCommand extends Command {
             String decrypted = CommandUtils.decryptSpace(name.getName());
             if (contains(msgText, decrypted)) {
                 statsCountServiceImpl.incrementStats(name.getUserId(), chat, StatsCountType.MENTION);
-                msgText = replace(msgText, decrypted, name);
+                msgText = replace(msgText, decrypted, name, links);
                 send = true;
             }
         }
 
         if (send) {
             statsCountServiceImpl.incrementStats(update.getMessage().getFrom().getId(), chat, StatsCountType.CALLING);
-            msgText = CommandUtils.decryptSpace(msgText);
+            msgText = CommandUtils.decryptSpace(restoreLinks(msgText, links));
             SendMessage sendMessage = new SendMessage(chat.getId().toString(), msgText);
             sendMessage.enableHtml(true);
             sendMessage.setReplyToMessageId(update.getMessage().getMessageId());

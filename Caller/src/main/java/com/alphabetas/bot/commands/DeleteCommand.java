@@ -1,5 +1,6 @@
 package com.alphabetas.bot.commands;
 
+import static com.alphabetas.bot.model.enums.ReturnCodesEnum.NOT_ENOUGH_RIGHTS;
 import com.alphabetas.bot.model.CallerUser;
 import com.alphabetas.bot.model.Name;
 import com.alphabetas.bot.model.StatsCount;
@@ -23,7 +24,11 @@ public class DeleteCommand extends Command {
 
     @Override
     public int execute(Update update) {
-        // delete message if starts with /
+        // "!" deletes other people's names
+        if(msgText.startsWith("!") && !isAdmin()) {
+            messageService.sendMessage("Команди, які починаються з \"!\", можуть використовувати лише адміністратори чату");
+            return NOT_ENOUGH_RIGHTS.getReturnCode();
+        }
 
         String[] args = CommandUtils.getNamesFromMessage(CommandUtils.trimMessage(msgText, getSpecialArgs()));
         args = Arrays.stream(args).distinct().toArray(String[]::new);
@@ -60,7 +65,6 @@ public class DeleteCommand extends Command {
                 } else {
                     if(msgText.startsWith("!")) {
                         nameService.delete(name);
-                        user.getNames().remove(name);
                         builder.append("успішно видалено!");
                     } else {
                         builder.append("зайнято іншою людиною. Чужі імена видаляти не можна!");

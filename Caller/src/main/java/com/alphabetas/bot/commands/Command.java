@@ -1,6 +1,7 @@
 package com.alphabetas.bot.commands;
 
 
+import com.alphabetas.bot.model.enums.CallerRoles;
 import com.alphabetas.bot.commands.container.CommandContainer;
 import com.alphabetas.bot.model.CallerChat;
 import com.alphabetas.bot.model.CallerUser;
@@ -50,6 +51,10 @@ public abstract class Command {
                 ", chat=" + chat +
                 ", user=" + user +
                 '}';
+    }
+
+    protected boolean isAdmin() {
+        return user.getRole().getRoleNumber() > CallerRoles.MEMBER.getRoleNumber();
     }
 
     public void updateCommand(Update update) {

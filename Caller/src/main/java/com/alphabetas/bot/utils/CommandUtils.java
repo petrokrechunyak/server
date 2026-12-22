@@ -77,6 +77,14 @@ public final class CommandUtils {
     }
 
 
+    /**
+     * Makes user's text safe to send with html parse mode. "&" is left as is:
+     * Telegram accepts it, and "&amp;" would be broken by a user named "amp".
+     */
+    public static String escapeHtml(String text) {
+        return text.replace("<", "&lt;").replace(">", "&gt;");
+    }
+
     public static boolean isAdmin(Long userId, Long chatId) {
         List<ChatMember> admins = messageService.getAdmins(chatId);
 

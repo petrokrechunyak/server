@@ -29,7 +29,7 @@ public class DivorceCallback extends CallBack {
             return;
         }
         MarriageModel marriageModel = marriageService.findByUserIdAndChat(user.getUserId(), chat);
-        if(answer) {
+        if(answer && marriageModel != null) {
             CallerUser user2 = marriageModel.getUser1().equals(user) ? marriageModel.getUser2() : marriageModel.getUser1();
             marriageService.delete(marriageModel);
             messageService.sendMessage(user2.getMentionedUser() + " співчуваємо, ваш шлюб проіснував "

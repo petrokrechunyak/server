@@ -15,5 +15,10 @@ public interface ChatService extends AbstractService<CallerChat> {
 
     void incrementMessages(CallerChat chat);
 
+    /**
+     * Moves everything stored for a group to its new id after Telegram turned it into a supergroup.
+     */
+    void migrate(Long oldId, Long newId);
+
 
 }

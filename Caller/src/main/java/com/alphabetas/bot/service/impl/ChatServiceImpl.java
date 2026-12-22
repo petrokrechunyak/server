@@ -35,6 +35,9 @@ public class ChatServiceImpl implements ChatService {
     @Autowired
     private PremiumChatService premiumChatService;
 
+    @Autowired
+    private ChatMigrator chatMigrator;
+
     @Override
     public CallerChat save(CallerChat callerChat) {
         return chatRepo.save(callerChat);
@@ -77,6 +80,11 @@ public class ChatServiceImpl implements ChatService {
     public void incrementMessages(CallerChat chat) {
         chat.setAllMessages(chat.getAllMessages()+1);
         save(chat);
+    }
+
+    @Override
+    public void migrate(Long oldId, Long newId) {
+        chatMigrator.migrate(oldId, newId);
     }
 
     @Override
